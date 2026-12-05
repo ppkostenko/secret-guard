@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest -v tests/test_secret_guard.py
+      - run: python -m unittest discover -v -s tests
 
   pre-commit-framework:
     # The hook as the pre-commit framework runs it, from this checkout.

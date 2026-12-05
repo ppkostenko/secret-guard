@@ -151,5 +151,23 @@ class FingerprintTest(Repo):
         self.assertEqual(key.read_text(), "garbage\n")
 
 
+
+class OneValueNeverSilencesAnother(Repo):
+    def test_two_secrets_of_one_rule_on_one_line(self):
+        first = "gh" + "p_" + A + "11111111"
+        second = "gh" + "p_" + A + "22222222"
+        self.write("a.txt", f"{first} {second}\n")
+        self.git("add", "-A")
+        code, out = self.scan("--staged")
+        self.assertEqual(code, 3)
+        fps = sorted(set(re.findall(r"fp:[0-9a-f]{16}", out)))
+        self.assertEqual(len(fps), 2, out)
+        allow = self.root / ".git/info/secret-guard-allow"
+        allow.write_text(f"{fps[0]} | fake value for tests\n")
+        code, out = self.scan("--staged")
+        self.assertEqual(code, 3, "allowing one value must not silence the other")
+        allow.write_text(f"{fps[0]} | fake\n{fps[1]} | fake\n")
+        self.assertEqual(self.scan("--staged")[0], 0)
+
 if __name__ == "__main__":
     unittest.main()

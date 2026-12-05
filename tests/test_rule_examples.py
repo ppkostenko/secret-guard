@@ -87,8 +87,13 @@ def fires_on_path(rule, path, module=sg):
     return rule in {entry[3] for entry in found}
 
 
+def hit_names(hits):
+    """rules_for() returns (rule, value) pairs; only the rule names matter here."""
+    return {hit[0] if isinstance(hit, tuple) else hit for hit in hits}
+
+
 def fires_on_line(rule, line, module=sg):
-    return rule in module.rules_for(line.rstrip("\n"))
+    return rule in hit_names(module.rules_for(line.rstrip("\n")))
 
 
 def positives(rule, module=sg):
@@ -150,8 +155,8 @@ class RuleExamples(unittest.TestCase):
                         sg.check_name(text, "x", found)
                         self.assertEqual(found, set(), f"negative for {rule!r} is blocked as {sorted(e[3] for e in found)}")
                     else:
-                        hits = sg.rules_for(text)
-                        self.assertEqual(hits, [], f"negative for {rule!r} is blocked as {hits}")
+                        hits = hit_names(sg.rules_for(text))
+                        self.assertEqual(hits, set(), f"negative for {rule!r} is blocked as {sorted(hits)}")
 
 
 if __name__ == "__main__":

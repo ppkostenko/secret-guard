@@ -164,6 +164,8 @@ def parse_value(rest):
 
 
 def assigned_secret(line):
+    """Every secret value assigned to a secret-looking name on the line."""
+    values = []
     for match in ASSIGN.finditer(line):
         if NOT_SECRET_NAME.search(match.group("tail") or ""):
             continue
@@ -181,13 +183,14 @@ def assigned_secret(line):
         if quoted and "{" in value and "}" in value:  # an f-string or template
             continue
         if quoted and len(value) >= (8 if password_name else 16) and looks_random(value):
-            return value
+            values.append(value)
+            continue
         # Unquoted code such as obj.attr, call() or items[0] is an expression, not a value.
         if not quoted and not re.search(r"[()\[\]{}]", value) and looks_random(value):
             # 8 is enough for a password with upper, lower and digits, as in a DSN.
             if len(value) >= (10 if password_name else 12) or (password_name and len(value) >= 8 and STRONG.match(value)):
-                return value
-    return None
+                values.append(value)
+    return values
 
 
 def url_password(match):
@@ -199,32 +202,27 @@ def url_password(match):
 
 
 def rules_for(line):
-    """[(rule, matched secret text)], one entry per rule. The text is for fingerprints only."""
+    """[(rule, matched secret text)], one entry per distinct value, so each value gets its own
+    fingerprint and allowing one value never silences another. The text is for fingerprints only."""
     clean = ESCAPES.sub(" ", line)
     hits = []
+
+    def add(rule, values):
+        for value in dict.fromkeys(values):  # distinct, in order
+            hits.append((rule, value))
+
     for name, pattern in TOKEN_RULES:
-        value = next((m.group(0) for m in pattern.finditer(clean) if not PLACEHOLDER.search(m.group(0))), None)
-        if value is not None:
-            hits.append((name, value))
-    value = next((m.group(1) for m in BEARER.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))), None)
-    if value is not None:
-        hits.append(("auth-header", value))
-    value = next((m.group(1) for m in CLI_TOKEN.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))), None)
-    if value is None:
-        value = next((v for m in CLI_PASSWORD.finditer(clean) for v in m.groups()
-                      if v and is_literal(v) and looks_random(v) and not re.search(r"[()]|/(?:tcp|udp)$", v)), None)
-    if value is not None:
-        hits.append(("cli-secret", value))
-    value = next((m.group(1) for m in URL_PASSWORD.finditer(line) if url_password(m)), None)
-    if value is not None:
-        hits.append(("url-password", value))
-    value = next((m.group(1) for m in SQL_PASSWORD.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))), None)
-    if value is not None:
-        hits.append(("sql-password", value))
+        add(name, (m.group(0) for m in pattern.finditer(clean) if not PLACEHOLDER.search(m.group(0))))
+    add("auth-header", (m.group(1) for m in BEARER.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))))
+    cli = [m.group(1) for m in CLI_TOKEN.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))]
+    if not cli:
+        cli = [v for m in CLI_PASSWORD.finditer(clean) for v in m.groups()
+               if v and is_literal(v) and looks_random(v) and not re.search(r"[()]|/(?:tcp|udp)$", v)]
+    add("cli-secret", cli)
+    add("url-password", (m.group(1) for m in URL_PASSWORD.finditer(line) if url_password(m)))
+    add("sql-password", (m.group(1) for m in SQL_PASSWORD.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))))
     if not hits and len(line) <= MAX_ASSIGN_LINE:
-        value = assigned_secret(line)
-        if value:
-            hits.append(("assigned-secret", value))
+        add("assigned-secret", assigned_secret(line))
     return hits
 
 

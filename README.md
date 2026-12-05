@@ -9,7 +9,7 @@ A pre-commit hook that stops secret keys from getting into git.
 
 ```
 $ git commit -m "add config"
-config.py:1  [stripe-key]
+config.py:1  [stripe-key]  fp:3f9a1c0b7d2e4a61
 
 secret-guard: 1 possible secret(s). Values are hidden on purpose.
 Real secret: take it out and load it from the environment or a secret manager.
@@ -135,13 +135,23 @@ This is also why the hook never prints a value: its own output is something an a
 
 ## False positives
 
-Add a line to `.git/info/secret-guard-allow` in that repository. The file is local and never committed.
+Every finding ends with a fingerprint of the value:
 
 ```
-<exact path> | <rule> | <reason>
+config.py:12  [stripe-key]  fp:3f9a1c0b7d2e4a61
 ```
 
-For example:
+To accept that one value, add a line to `.git/info/secret-guard-allow` in that repository. The file is local and never committed.
+
+```
+fp:3f9a1c0b7d2e4a61 | test key from the Stripe docs
+```
+
+The entry matches that exact value in any file and for any rule. A different secret in the same file, or even on the same line, is still blocked.
+
+The fingerprint is the first 16 hex characters of HMAC-SHA256 over the value. The key is 32 random bytes in `.git/info/secret-guard-key`, created on first use with mode 0600 and shared by worktrees. It is never printed or committed. Without that key, a fingerprint tells nothing about the value. If the key can't be created, for example in a read-only `.git`, fingerprints are left out and the scan still runs.
+
+The older form still works, but it silences a rule for the whole file, so use it only for files that will never hold a real secret:
 
 ```
 docs/setup.md | private-key | example key in the guide
@@ -150,6 +160,8 @@ docs/setup.md | private-key | example key in the guide
 A broken line in that file is skipped with a warning. The rest of the guard keeps working.
 
 To skip the hook once: `git commit --no-verify`.
+
+To turn it off in one repository: `git config secretguard.enabled false`. The hook then lets every commit through and prints one line saying it is off. Only an explicit `false` turns it off; unset, `true` or an invalid value keep it on. `--history` and `--all` ignore the switch. Turn it back on with `git config --unset secretguard.enabled`.
 
 ## Scan what is already there
 
@@ -167,6 +179,10 @@ python3 -I ~/secret-guard/secret_guard.py --history
 
 Exit codes: `0` clean, `3` possible secret, anything else means the scan failed. With `--hook`, a failed scan exits `0` with a warning instead.
 
+### Untrusted repositories
+
+The scanner is safe to run inside a repository you don't trust, for example `--history` on a fresh download. A repository's own `.git/config` can name a program for git to run: `core.fsmonitor` did exactly that during a scan until v1.2.0. Every git call now runs with `core.fsmonitor=false`, `core.hooksPath=/dev/null` and `--no-pager`, and environment variables that inject config or name a program (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_ASKPASS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND` and similar) are dropped. Filters, textconv and external diff drivers can't run: the scanner only reads the index and committed objects and passes `--no-ext-diff` and `--no-textconv`.
+
 ## Uninstall
 
 Delete `.git/hooks/pre-commit` and `.git/hooks/secret_guard.py` in that repository.
@@ -174,10 +190,12 @@ Delete `.git/hooks/pre-commit` and `.git/hooks/secret_guard.py` in that reposito
 ## Tests
 
 ```bash
-python3 -m unittest tests/test_secret_guard.py
+python3 -m unittest discover -s tests
 ```
 
-45 tests build real git repositories with fake keys. The fake keys are assembled at runtime, so the test file itself contains no secret. Every test checks both sides: the secret is blocked, and no part of it appears in the output.
+70 tests build real git repositories with fake keys. The fake keys are assembled at runtime, so the test files themselves contain no secret. Every test checks both sides: the secret is blocked, and no part of it appears in the output.
+
+Every rule must have at least one example that fires and one near miss that doesn't, or the tests fail. Positives live in `MUST_BLOCK` and `BLOCKED_NAMES` in `tests/test_secret_guard.py`; near misses live in `NEGATIVES` in `tests/test_rule_examples.py`. A new rule without both can't be merged.
 
 The repository passes its own scan: `python3 -I secret_guard.py --all` and `--history` find nothing.
 
