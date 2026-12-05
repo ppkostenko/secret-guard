@@ -37,7 +37,7 @@ If the repository already uses [pre-commit](https://pre-commit.com) 3.2 or newer
 
 ```yaml
   - repo: https://github.com/ppkostenko/secret-guard
-    rev: v1.1.0
+    rev: v1.2.0
     hooks:
       - id: secret-guard
 ```
