@@ -220,7 +220,13 @@ class ScanError(Exception):
 
 # Settings that change what a diff or a path looks like are pinned, so that no user config,
 # attribute or environment variable can hide an added line.
-GIT = ["git", "--no-replace-objects", "-c", "core.precomposeunicode=false", "-c", "core.quotepath=true",
+# They also stop anything the scanned repository's own .git/config asks git to run (see ENV below):
+# core.fsmonitor is the only key that ran a command during our calls (git 2.39, ls-files and index refresh);
+# core.hooksPath and --no-pager are belt and braces, since none of our commands runs hooks or a pager.
+# filters, textconv, diff.<driver>.command and diff.external only act on worktree or external diffs,
+# which DIFF_ARGS already switch off.
+GIT = ["git", "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+       "-c", "core.precomposeunicode=false", "-c", "core.quotepath=true",
        "-c", "diff.orderFile=", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
        "-c", "diff.relative=false"]
 DIFF_ARGS = ["-p", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -228,7 +234,12 @@ DIFF_ARGS = ["-p", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff
 HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 ENV = {k: v for k, v in os.environ.items()
        if k not in ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS",
-                    "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_REPLACE_REF_BASE")}
+                    "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_REPLACE_REF_BASE",
+                    # config injected through the environment could re-enable core.fsmonitor and friends;
+                    # the other variables name programs git would run (pager, editor, ssh, askpass, proxy)
+                    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
+                    "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND")
+       and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
 
 
 def git(*args, ok=(0,)):

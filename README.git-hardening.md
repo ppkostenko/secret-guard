@@ -1,0 +1,3 @@
+### Untrusted repositories
+
+The scanner is safe to run inside a repository you do not trust, for example `--history` on a fresh download. Every git call runs with `core.fsmonitor=false`, `core.hooksPath=/dev/null` and `--no-pager`. Environment variables that inject config or name a program to run (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_ASKPASS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND` and similar) are dropped. Filters, textconv and external diff drivers cannot run, because the scanner only reads the index and committed objects and passes `--no-ext-diff` and `--no-textconv`. `tests/test_git_hardening.py` plants a marker-writing script behind each of these keys and checks that it never runs.
