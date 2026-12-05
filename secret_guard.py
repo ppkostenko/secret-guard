@@ -412,6 +412,10 @@ def main():
 
     # Paths printed by git are relative to the top directory, so run from there.
     os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")))
+    if (args.staged and git("config", "--bool", "--get", "secretguard.enabled", ok=(0, 1, 128)).strip() == b"false"
+            and git("config", "--get", "secretguard.enabled", ok=(0, 1, 128)).strip()):  # an empty value is not explicit
+        print("secret-guard: off in this repository (git config secretguard.enabled false)", file=sys.stderr)
+        return 0  # only an explicit false; unset, true or an invalid value (code 128) keep the scan on
     allowed = load_allow()
     found = set()
     if args.staged:
