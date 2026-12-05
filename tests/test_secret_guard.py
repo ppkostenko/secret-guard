@@ -111,6 +111,9 @@ MUST_BLOCK = {
     "azure storage key": ("a.txt", "DefaultEndpointsProtocol=https;AccountName=acme;Account" + "Key=" + (A * 4)[:86] + "==;\n", A),
     "alibaba key id": ("a.txt", "LT" + "AI5tAb3dE6gH1jK4mN\n", "5tAb3dE6gH1jK4mN"),
     "tencent key id": ("a.txt", "AK" + "IDAb3dE6gH1jK4mN7pQ9sT2v\n", "Ab3dE6gH1jK4mN7pQ9sT2v"),
+    "tiktok access token": ("a.env.txt", "TIKTOK_ACCESS_" + "TOKEN=" + (HEX * 3)[:40] + "\n", (HEX * 3)[:40]),
+    "tiktok token quoted": ("a.py", 'access_to' + 'ken = "' + (HEX * 3)[:40] + '"\n', (HEX * 3)[:40]),
+    "google ads developer token": ("google-ads.yaml", "developer_" + "token: " + A[:22] + "\n", A[:22]),
     "line starting with ++": ("a.txt", "++ to" + f"ken={A}\n", A),
 }
 
@@ -180,6 +183,8 @@ MUST_PASS = {
     "turnkey word": ("a.md", "A turnkey-" + HEX * 2 + " setup.\n"),
     "akid word": ("a.md", "AKIDS_ARE_WELCOME_HERE_TODAY\n"),
     "azure placeholder": ("a.md", "AccountKey=<your-account-key>\n"),
+    "git sha assigned": ("a.py", 'COMMIT = "' + HEX * 2 + HEX[:8] + '"\n'),
+    "checksum": ("a.json", '{"sha512": "' + HEX * 8 + '", "integrity": "x"}\n'),
     "minified line": ("a.html", "x" * 5000 + " to" + f"ken={A}\n"),
     "env example": (".env.example", "API_KEY=\n"),
     "environment.md": ("environment.md", "text\n"),

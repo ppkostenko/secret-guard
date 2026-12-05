@@ -118,10 +118,12 @@ REFERENCE = re.compile(
     r"^\$[A-Za-z_({]|^%[A-Za-z_(]|\$\{|\{\{|^\{[A-Za-z_][\w.\[\]]*\}$|^projects/[^/]+/secrets/|^op://|"
     r"^(?:https?|gs)://[^@]*$|^[./~][\w./-]*/|^[\w./~-]+\.(?:json|pem|key|txt|env|ya?ml)$")
 # Names, not values: snake_case or kebab-case words with short numbers (next_token123,
-# bq-db-password-v3, prod-scope-2024a), a.column, a dev default like postgres123, a UUID, a git sha.
+# bq-db-password-v3, prod-scope-2024a), a.column, a dev default like postgres123, a UUID.
+# Pure hex is NOT exempt: TikTok and many other tokens are 32-64 hex characters. Git shas and
+# hashes are recognised by their names instead (commit_token, token_sha256: NOT_SECRET_*).
 IDENTIFIER = re.compile(
     r"^[a-z]+[0-9]{0,4}(?:[_-](?:[a-z]+[0-9]{0,4}|v?[0-9]{1,4}[a-z]?))*$|^[a-z][a-z0-9_]{0,9}\.[a-z_][a-z0-9_]*$|"
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^[0-9a-f]{40}$|^[0-9a-f]{64}$|^arn:")
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^arn:")
 # Tokens that identify something rather than grant access.
 NOT_SECRET_TOKEN = re.compile(r"(?:app|event|idempotency|commit|page|next|nextpage|continuation|request|trace|"
                               r"run|model|sync|cursor|max|num|total|csrf|xsrf)[_-]?$", re.I)
