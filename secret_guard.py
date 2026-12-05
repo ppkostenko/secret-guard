@@ -25,6 +25,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 
 ALLOW_FILE = "info/secret-guard-allow"
 KEY_FILE = "info/secret-guard-key"
@@ -215,14 +216,17 @@ def rules_for(line):
         add(name, (m.group(0) for m in pattern.finditer(clean) if not PLACEHOLDER.search(m.group(0))))
     add("auth-header", (m.group(1) for m in BEARER.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))))
     cli = [m.group(1) for m in CLI_TOKEN.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))]
-    if not cli:
-        cli = [v for m in CLI_PASSWORD.finditer(clean) for v in m.groups()
-               if v and is_literal(v) and looks_random(v) and not re.search(r"[()]|/(?:tcp|udp)$", v)]
+    cli += [v for m in CLI_PASSWORD.finditer(clean) for v in m.groups()
+            if v and is_literal(v) and looks_random(v) and not re.search(r"[()]|/(?:tcp|udp)$", v)]
     add("cli-secret", cli)
     add("url-password", (m.group(1) for m in URL_PASSWORD.finditer(line) if url_password(m)))
     add("sql-password", (m.group(1) for m in SQL_PASSWORD.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))))
-    if not hits and len(line) <= MAX_ASSIGN_LINE:
-        add("assigned-secret", assigned_secret(line))
+    # Always run, so a value next to another finding is still reported on its own. A value that
+    # another rule already reported is not reported twice.
+    if len(line) <= MAX_ASSIGN_LINE:
+        seen = {value for _, value in hits}
+        add("assigned-secret", (v for v in assigned_secret(line)
+                                if v not in seen and not any(v in other or other in v for other in seen)))
     return hits
 
 
@@ -240,12 +244,24 @@ def fingerprint_key():
         path = os.path.join(os.path.abspath(os.fsdecode(git("rev-parse", "--git-common-dir").rstrip(b"\n"))), KEY_FILE)
         if not os.path.exists(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
+            # Write a complete temporary file, then link it into place: a second process either
+            # sees no key or a whole key, never an empty file.
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".secret-guard-key-")
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as handle:
                     handle.write(os.urandom(32).hex() + "\n")
-            except FileExistsError:  # another process created it first
-                pass
+                os.chmod(tmp, 0o600)
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:  # another process won the race; use its key
+                    pass
+            finally:
+                os.unlink(tmp)
+        info = os.stat(path)
+        # A key that someone else owns or can read may be known to them, for example one that came
+        # inside a downloaded archive: then fingerprints could be guessed, so do not use it.
+        if info.st_mode & 0o077 or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+            raise ValueError("untrusted key file")
         with open(path, encoding="ascii") as handle:
             text = handle.read().strip()
         if re.fullmatch(r"[0-9a-f]{64}", text):
@@ -272,11 +288,16 @@ class ScanError(Exception):
 # Settings that change what a diff or a path looks like are pinned, so that no user config,
 # attribute or environment variable can hide an added line.
 # They also stop anything the scanned repository's own .git/config asks git to run (see ENV below):
-# core.fsmonitor is the only key that ran a command during our calls (git 2.39, ls-files and index refresh);
+# core.fsmonitor ran a command during our calls (git 2.39, ls-files and index refresh), and so did the lazy
+# fetch of a partial clone (see protocol.allow below);
 # core.hooksPath and --no-pager are belt and braces, since none of our commands runs hooks or a pager.
 # filters, textconv, diff.<driver>.command and diff.external only act on worktree or external diffs,
 # which DIFF_ARGS already switch off.
+# protocol.allow=never: a partial clone fetches missing objects on demand, and that fetch runs
+# remote.<name>.uploadpack or core.sshCommand from the repository's own config. With no transport
+# allowed, a missing object makes the scan fail instead of running anything.
 GIT = ["git", "--no-pager", "--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+       "-c", "protocol.allow=never",
        "-c", "core.precomposeunicode=false", "-c", "core.quotepath=true",
        "-c", "diff.orderFile=", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
        "-c", "diff.relative=false"]
@@ -291,6 +312,7 @@ ENV = {k: v for k, v in os.environ.items()
                     "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
                     "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND")
        and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+ENV["GIT_NO_LAZY_FETCH"] = "1"  # git 2.44+: never fetch missing objects of a partial clone
 
 
 def git(*args, ok=(0,)):
@@ -344,18 +366,24 @@ def scan_diff(diff, where, found):
         raise ScanError("the patch and the list of changed files disagree")
 
 
+# The private-key rule matches the PEM header line, which is the same for every key of a type,
+# so a fingerprint would allow every such key. These findings get no fingerprint: allow them by path.
+NO_FINGERPRINT = {"private-key"}
+
+
 def check_name(path, where, found):
+    # The rule is part of the fingerprinted value, so allowing one never allows the other.
     if FILE_RULE.search(path) and not SAFE_ENV.search(path):
-        found.add((where, path, 0, "sensitive-file", fingerprint(path)))
+        found.add((where, path, 0, "sensitive-file", fingerprint("sensitive-file\0" + path)))
     if rules_for(path):
-        found.add((where, path, 0, "secret-in-name", fingerprint(path)))
+        found.add((where, path, 0, "secret-in-name", fingerprint("secret-in-name\0" + path)))
 
 
 def check_line(path, number, raw, where, found):
     # Dropping NUL bytes turns UTF-16 text with Latin characters into readable ASCII.
     line = raw.replace(b"\0", b"").decode("utf-8", "replace")
     for rule, value in rules_for(line):
-        found.add((where, path, number, rule, fingerprint(value)))
+        found.add((where, path, number, rule, "" if rule in NO_FINGERPRINT else fingerprint(value)))
 
 
 def scan_staged(found):
@@ -454,6 +482,8 @@ def main():
     mode.add_argument("--hook", action="store_true", help="--staged for a hook runner: only a finding fails")
     mode.add_argument("--history", nargs="?", const="", metavar="BASE")
     mode.add_argument("--all", action="store_true")
+    parser.add_argument("--no-allow", action="store_true",
+                        help="ignore .git/info/secret-guard-allow, for example in a repository you downloaded")
     parser.add_argument("--time-limit", type=int, help=f"seconds, 0 for none (default: {TIME_LIMIT} for --staged, none otherwise)")
     args = parser.parse_args()
     args.staged = args.staged or args.hook
@@ -468,11 +498,14 @@ def main():
 
     # Paths printed by git are relative to the top directory, so run from there.
     os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")))
-    if (args.staged and git("config", "--bool", "--get", "secretguard.enabled", ok=(0, 1, 128)).strip() == b"false"
-            and git("config", "--get", "secretguard.enabled", ok=(0, 1, 128)).strip()):  # an empty value is not explicit
+    # Read from .git/config only, never through include.path: a committed file that a project asks
+    # people to include must not be able to turn the check off.
+    switch = ("config", "--local", "--no-includes")
+    if (args.staged and git(*switch, "--bool", "--get", "secretguard.enabled", ok=(0, 1, 128)).strip() == b"false"
+            and git(*switch, "--get", "secretguard.enabled", ok=(0, 1, 128)).strip()):  # an empty value is not explicit
         print("secret-guard: off in this repository (git config secretguard.enabled false)", file=sys.stderr)
         return 0  # only an explicit false; unset, true or an invalid value (code 128) keep the scan on
-    allowed, allowed_values = load_allow()
+    allowed, allowed_values = (set(), set()) if args.no_allow else load_allow()
     found = set()
     if args.staged:
         scan_staged(found)
@@ -484,6 +517,9 @@ def main():
         signal.alarm(0)
 
     findings = sorted(f for f in found if (f[1], f[3]) not in allowed and not (f[4] and f[4] in allowed_values))
+    if len(found) > len(findings):
+        print(f"secret-guard: {len(found) - len(findings)} finding(s) allowed by .git/{ALLOW_FILE}"
+              " (--no-allow shows them)", file=sys.stderr)
     for where, path, number, rule, fp in findings:
         print(f"{where + ' ' if where else ''}{show(path)}{':' + str(number) if number else ''}  [{rule}]"
               f"{'  ' + fp if fp else ''}")

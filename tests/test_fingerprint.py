@@ -97,7 +97,12 @@ class FingerprintTest(Repo):
                 self.git("add", "-A", "-f")
                 code, out = self.scan("--staged")
                 self.assertEqual(code, 3, out)
-                self.assertRegex(out, r"\[[a-z-]+\]  fp:[0-9a-f]{16}\n")
+                lines = [l for l in out.splitlines() if l.endswith("]") or "]  fp:" in l]
+                for line in lines:
+                    if "[private-key]" in line:  # the PEM header is shared by every key: no fingerprint
+                        self.assertNotIn("fp:", line, out)
+                    else:
+                        self.assertRegex(line, r"\[[a-z-]+\]  fp:[0-9a-f]{16}$")
                 self.assertNotIn(hidden, out)
                 self.git("reset", "-q", "--hard")
 
@@ -168,6 +173,85 @@ class OneValueNeverSilencesAnother(Repo):
         self.assertEqual(code, 3, "allowing one value must not silence the other")
         allow.write_text(f"{fps[0]} | fake\n{fps[1]} | fake\n")
         self.assertEqual(self.scan("--staged")[0], 0)
+
+
+class AuditV12(Repo):
+    """Each case reproduces a finding of the v1.2.0 audit."""
+
+    def staged_out(self, *args):
+        return self.scan("--staged", *args)
+
+    def test_one_fingerprint_never_allows_every_private_key(self):
+        dashes = "-" * 5
+        for name, body in (("fixture.txt", A * 2), ("notes.md", A[::-1] * 2)):
+            self.write(name, f"{dashes}BEGIN RSA PRIVATE KEY{dashes}\n{body}\n")
+        self.git("add", "-A")
+        code, out = self.staged_out()
+        self.assertEqual(code, 3)
+        self.assertNotIn("fp:", "".join(l for l in out.splitlines() if "[private-key]" in l))
+
+    def test_a_secret_next_to_an_allowed_one_still_blocks(self):
+        aws = "AK" + "IA" + "ABCDEFGH12345678"
+        self.write("b.py", f'cfg = "{aws}"; db_pass' + 'word = "Tr0ub' + '4dor3xyz"\n')
+        self.git("add", "-A")
+        code, out = self.staged_out()
+        fp = re.search(r"\[aws-key-id\]  (fp:[0-9a-f]{16})", out).group(1)
+        (self.root / ".git/info/secret-guard-allow").write_text(f"{fp} | documentation key\n")
+        code, out = self.staged_out()
+        self.assertEqual(code, 3, out)
+        self.assertIn("[assigned-secret]", out)
+        self.assertIn("1 finding(s) allowed", out)
+
+    def test_off_switch_cannot_come_from_an_included_file(self):
+        self.write(".gitconfig", "[secretguard]\n\tenabled = false\n")
+        self.git("config", "include.path", "../.gitconfig")
+        self.write("a.txt", MUST_BLOCK["github token"][1])
+        self.git("add", "-A")
+        self.assertEqual(self.staged_out()[0], 3)
+
+    def test_no_allow_ignores_the_allow_file(self):
+        self.write("a.txt", MUST_BLOCK["github token"][1])
+        self.git("add", "-A")
+        (self.root / ".git/info/secret-guard-allow").write_text("a.txt | github-token | planted\n")
+        self.assertEqual(self.staged_out()[0], 0)
+        self.assertEqual(self.staged_out("--no-allow")[0], 3)
+
+    def test_a_key_others_can_read_is_not_used(self):
+        self.write("a.txt", MUST_BLOCK["github token"][1])
+        self.git("add", "-A")
+        key = self.root / ".git/info/secret-guard-key"
+        key.parent.mkdir(exist_ok=True)
+        key.write_text("ab" * 32 + "\n")
+        key.chmod(0o644)
+        code, out = self.staged_out()
+        self.assertEqual(code, 3)
+        self.assertNotIn("fp:", out.split("\n\n")[0])
+
+    def test_name_rules_have_separate_fingerprints(self):
+        name = "gh" + "p_" + A + "12345678.env"
+        self.write(name, "x\n")
+        self.git("add", "-A")
+        out = self.staged_out()[1]
+        fps = re.findall(r"\[(?:sensitive-file|secret-in-name)\]  (fp:[0-9a-f]{16})", out)
+        self.assertEqual(len(fps), 2, out)
+        self.assertNotEqual(fps[0], fps[1])
+
+    def test_partial_clone_never_runs_the_repository_upload_command(self):
+        server = self.root.parent / (self.root.name + "-srv")
+        subprocess.run(["git", "init", "-q", str(server)], env=self.env, check=True)
+        run = lambda *a, cwd=server: subprocess.run(["git", *a], cwd=cwd, env=self.env, check=True, capture_output=True)
+        run("config", "user.email", "t@example.com"); run("config", "user.name", "t")
+        run("config", "uploadpack.allowFilter", "true")
+        (server / "a.txt").write_text("hello\n")
+        run("add", "-A"); run("commit", "-q", "-m", "x")
+        clone = self.root.parent / (self.root.name + "-clone")
+        subprocess.run(["git", "clone", "-q", "--no-checkout", "--filter=blob:none", "file://" + str(server), str(clone)],
+                       env=self.env, check=True, capture_output=True)
+        marker = self.root.parent / (self.root.name + "-PWNED")
+        run("config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack", cwd=clone)
+        for mode in ("--all", "--history"):
+            subprocess.run([sys.executable, str(SCANNER), mode], cwd=clone, env=self.env, capture_output=True)
+            self.assertFalse(marker.exists(), mode)
 
 if __name__ == "__main__":
     unittest.main()

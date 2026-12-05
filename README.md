@@ -147,7 +147,7 @@ To accept that one value, add a line to `.git/info/secret-guard-allow` in that r
 fp:3f9a1c0b7d2e4a61 | test key from the Stripe docs
 ```
 
-The entry matches that exact value in any file and for any rule. A different secret in the same file, or even on the same line, is still blocked.
+The entry matches that exact value in any file and for any rule. A different secret in the same file, or even on the same line, is still blocked. Private keys get no fingerprint, because the matched header line is the same for every key of a type: allow them by path.
 
 The fingerprint is the first 16 hex characters of HMAC-SHA256 over the value. The key is 32 random bytes in `.git/info/secret-guard-key`, created on first use with mode 0600 and shared by worktrees. It is never printed or committed. Without that key, a fingerprint tells nothing about the value. If the key can't be created, for example in a read-only `.git`, fingerprints are left out and the scan still runs.
 
@@ -181,7 +181,9 @@ Exit codes: `0` clean, `3` possible secret, anything else means the scan failed.
 
 ### Untrusted repositories
 
-The scanner is safe to run inside a repository you don't trust, for example `--history` on a fresh download. A repository's own `.git/config` can name a program for git to run: `core.fsmonitor` did exactly that during a scan until v1.2.0. Every git call now runs with `core.fsmonitor=false`, `core.hooksPath=/dev/null` and `--no-pager`, and environment variables that inject config or name a program (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_ASKPASS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND` and similar) are dropped. Filters, textconv and external diff drivers can't run: the scanner only reads the index and committed objects and passes `--no-ext-diff` and `--no-textconv`.
+The scanner is meant to be safe inside a repository you don't trust, for example `--history` on a fresh download. A repository's own `.git/config` can name a program for git to run. Before v1.2.0, two such settings ran during a scan: `core.fsmonitor`, and in a partial clone the on-demand fetch of missing objects, which runs `remote.<name>.uploadpack`. Every git call now runs with `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `protocol.allow=never` and `--no-pager`, plus `GIT_NO_LAZY_FETCH=1`. In a partial clone with missing objects the scan now fails with an error instead of fetching, and environment variables that inject config or name a program (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_ASKPASS`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND` and similar) are dropped. Filters, textconv and external diff drivers can't run: the scanner only reads the index and committed objects and passes `--no-ext-diff` and `--no-textconv`.
+
+A downloaded archive can also carry its own `.git/info/secret-guard-allow`. Every report says how many findings the allow file hid, and `--no-allow` ignores the file. A fingerprint key that others can read, or that you don't own, is not used.
 
 ## Uninstall
 
@@ -193,7 +195,7 @@ Delete `.git/hooks/pre-commit` and `.git/hooks/secret_guard.py` in that reposito
 python3 -m unittest discover -s tests
 ```
 
-70 tests build real git repositories with fake keys. The fake keys are assembled at runtime, so the test files themselves contain no secret. Every test checks both sides: the secret is blocked, and no part of it appears in the output.
+77 tests build real git repositories with fake keys. The fake keys are assembled at runtime, so the test files themselves contain no secret. Every test checks both sides: the secret is blocked, and no part of it appears in the output.
 
 Every rule must have at least one example that fires and one near miss that doesn't, or the tests fail. Positives live in `MUST_BLOCK` and `BLOCKED_NAMES` in `tests/test_secret_guard.py`; near misses live in `NEGATIVES` in `tests/test_rule_examples.py`. A new rule without both can't be merged.
 
