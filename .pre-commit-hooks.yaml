@@ -1,0 +1,14 @@
+# For the pre-commit framework (https://pre-commit.com). It checks what is staged, so it runs once
+# per commit on the whole index, not on a list of files. --hook lets the commit through with a
+# warning if the scan itself fails, and blocks only on a possible secret. verbose: pre-commit
+# shows hook output only on failure, and that warning must be seen. stages needs pre-commit 3.2+.
+- id: secret-guard
+  name: secret-guard
+  description: Stop secret keys from getting into git. Never prints the key.
+  entry: secret_guard.py --hook
+  language: script
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+  verbose: true
+  minimum_pre_commit_version: "3.2.0"

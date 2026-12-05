@@ -1,0 +1,27 @@
+name: False positive
+description: The hook blocked a line that holds no secret.
+labels: [false positive]
+body:
+  - type: markdown
+    attributes:
+      value: "**Never paste a real key, token or password here.** Replace every character of a value with `x` (letters) or `9` (digits), keeping its length and punctuation."
+  - type: input
+    id: rule
+    attributes:
+      label: Rule
+      description: The rule in square brackets, for example `assigned-secret`.
+    validations:
+      required: true
+  - type: textarea
+    id: line
+    attributes:
+      label: The line, with the value masked
+      description: "For example: `token = response_v2_token` or `API_KEY = \"xxxx9999xxxx9999\"`."
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: file
+    attributes:
+      label: File type
+      description: For example `.py`, `.sql`, `docker-compose.yaml`.

@@ -28,3 +28,34 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest -v tests/test_secret_guard.py
+
+  pre-commit-framework:
+    # The hook as the pre-commit framework runs it, from this checkout.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pre-commit
+      - name: Clean commit passes, a fake key is blocked
+        shell: bash
+        run: |
+          set -u
+          hook_repo="$PWD"
+          git -C "$hook_repo" config user.email ci@example.invalid
+          git -C "$hook_repo" config user.name ci
+          rev=$(git -C "$hook_repo" rev-parse HEAD)
+          work=$(mktemp -d) && cd "$work" && git init -q
+          git config user.email ci@example.invalid && git config user.name ci
+          printf 'repos:\n  - repo: %s\n    rev: %s\n    hooks:\n      - id: secret-guard\n' "$hook_repo" "$rev" > .pre-commit-config.yaml
+          pre-commit install
+          git add .pre-commit-config.yaml && git commit -q -m "clean commit"
+          key="ghp_""Ab3dE6gH1jK4mN7pQ9sT2vW5xY8z12345678"
+          printf 'token = "%s"\n' "$key" > leak.txt && git add leak.txt
+          if git commit -q -m "leak" > out.txt 2>&1; then cat out.txt; echo "the fake key was not blocked"; exit 1; fi
+          if grep -q "Ab3dE6gH1jK4" out.txt; then echo "the value was printed"; exit 1; fi
+          grep -q "github-token" out.txt && echo "blocked without printing the value"

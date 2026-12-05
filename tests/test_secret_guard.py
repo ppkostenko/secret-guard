@@ -81,6 +81,36 @@ MUST_BLOCK = {
     "pem concatenated": ("a.js", "const k = '" + DASHES + "BEGIN PRIVATE KEY" + DASHES + "\\n' +\n", DASHES + "\\n"),
     "pem double escaped": ("a.json", '"private_' + 'key": "' + DASHES + "BEGIN PRIVATE KEY" + DASHES + "\\\\nMIIE" + A + '"\n', A),
     "remote url password": ("a.py", 'url = "postgresql://user:pass123' + '@prod-db.example.net/app"\n', "pass123"),
+    "gitlab token": ("a.txt", "gl" + "pat-" + A + "\n", A),
+    "huggingface token": ("a.txt", "h" + "f_" + A + "abcdef\n", A),
+    "npm token": ("a.npmrc", "n" + "pm_" + A + "12345678\n", A),
+    "pypi token": ("a.txt", "py" + "pi-AgEIcHlwaS5vcmc" + A * 2 + "\n", A),
+    "digitalocean token": ("a.txt", "do" + "p_v1_" + HEX * 4 + "\n", HEX * 4),
+    "telegram bot token": ("a.py", "bot = Bot('123456789:A" + "A" + A + "12345')\n", A),
+    "discord bot token": ("a.py", "client.run('M" + A[:23] + ".Ab3dE6." + A + "')\n", A),
+    "shopify token": ("a.txt", "sh" + "pat_" + HEX * 2 + "\n", HEX * 2),
+    "square token": ("a.txt", "sq" + "0atp-" + A[:22] + "\n", A[:22]),
+    "teams webhook": ("a.txt", "https://acme.webhook.office" + ".com/webhookb2/" + A + "@x/IncomingWebhook/" + A + "\n", A),
+    "zapier webhook": ("a.txt", "https://hooks.zapier" + ".com/hooks/catch/123456/" + A[:10] + "\n", A[:10]),
+    "discord webhook": ("a.txt", "https://discord" + ".com/api/webhooks/123456789012/" + A + "\n", A),
+    "curl user": ("a.sh", "curl -u admin:" + "Tr0ub4dor3x https://api.example.net\n", "Tr0ub4dor3x"),
+    "docker login": ("a.sh", "docker login -u ci -p " + "Tr0ub4dor3x registry.example.net\n", "Tr0ub4dor3x"),
+    "sshpass": ("a.sh", "sshpass -p " + "'Tr0ub4dor3x' ssh deploy@10.0.0.5\n", "Tr0ub4dor3x"),
+    "kubectl literal": ("a.sh", "kubectl create secret generic db --from-literal=pass" + "word=Tr0ub4dor3x\n", "Tr0ub4dor3x"),
+    # The legacy npm token is a UUID. Built from pieces, so GitHub push protection does not see a token here.
+    "npmrc auth token": (".npmrc", "//registry.npmjs.org/:_auth" + "Token=" + "-".join(["01234567", "89ab", "4def", "8123", "456789abcdef"]) + "\n", "456789abcdef"),
+    "curl user no space": ("a.sh", "curl -uadmin:" + "Tr0ub4dor3x https://api.example.net\n", "Tr0ub4dor3x"),
+    "curl proxy user": ("a.sh", "curl --proxy-user admin:" + "Tr0ub4dor3x https://api.example.net\n", "Tr0ub4dor3x"),
+    "wget password": ("a.sh", "wget --user=ci --pass" + "word=Tr0ub4dor3x https://files.example.net/a\n", "Tr0ub4dor3x"),
+    "gitlab feed token": ("a.txt", "gl" + "ft-" + A + "\n", A),
+    "testpypi token": ("a.txt", "py" + "pi-AgENdGVzdC5weXBpLm9yZw" + A * 2 + "\n", A),
+    "square eaaa token": ("a.txt", "SQUARE=EA" + "AA" + A * 2 + "1234\n", A),
+    "teams workflow": ("a.txt", "https://prod-12.westeurope.logic.azure" + ".com:443/workflows/" + HEX * 2 + "/triggers/manual/paths/invoke?api-version=1&sig=" + A + "\n", A),
+    "hubspot token": ("a.txt", "pa" + "t-na1-01234567-89ab-4def-8123-456789abcdef\n", "456789abcdef"),
+    "mailgun key": ("a.txt", "MAILGUN=k" + "ey-" + HEX * 2 + "\n", HEX * 2),
+    "azure storage key": ("a.txt", "DefaultEndpointsProtocol=https;AccountName=acme;Account" + "Key=" + (A * 4)[:86] + "==;\n", A),
+    "alibaba key id": ("a.txt", "LT" + "AI5tAb3dE6gH1jK4mN\n", "5tAb3dE6gH1jK4mN"),
+    "tencent key id": ("a.txt", "AK" + "IDAb3dE6gH1jK4mN7pQ9sT2v\n", "Ab3dE6gH1jK4mN7pQ9sT2v"),
     "line starting with ++": ("a.txt", "++ to" + f"ken={A}\n", A),
 }
 
@@ -129,6 +159,27 @@ MUST_PASS = {
     "identifier with digits": ("a.py", "to" + "ken = next_token123\n"),
     "compose default": ("docker-compose.yaml", "POSTGRES_PASS" + "WORD: postgres123\n"),
     "local url": ("a.py", 'url = "postgresql://user:pass123' + '@localhost/test"\n'),
+    "curl user variable": ("a.sh", 'curl -u "$USER:$TOKEN" https://api.example.net\n'),
+    "curl user word password": ("a.md", "curl -u user:password https://api.example.net\n"),
+    "docker login stdin": ("a.sh", 'echo "$PW" | docker login -u ci --password-stdin registry.example.net\n'),
+    "docker port flag": ("a.sh", "docker run -p 8080:80 -p 5432:5432 postgres:16\n"),
+    "kubectl from file": ("a.sh", "kubectl create secret generic db --from-file=creds.json\n"),
+    "npmrc env token": (".npmrc", "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n"),
+    "base64 in a notebook": ("a.ipynb", '"image/png": "iVBORw0KGgo/M' + A[:23] + '.Ab3dE6.' + A + '",\n'),
+    "docker port tcp": ("Makefile", "\tdocker run -p 8080:80/tcp nginx\n"),
+    "podman port": ("a.sh", "podman run -p 127.0.0.1:5432:5432/tcp postgres\n"),
+    "compose project": ("Makefile", "\tdocker compose -p myapp_v2 up -d\n"),
+    "docker exec mkdir": ("a.sh", "docker exec app mkdir -p logs2024\n"),
+    "pytest plugin flag": ("a.sh", "docker run --rm app pytest -p no:cacheprovider2\n"),
+    "configmap literal": ("a.sh", "kubectl create configmap cfg --from-literal=region=eu-west1\n"),
+    "python private attribute": ("a.py", "self._pass" + "word = hashlib.sha256(raw).hexdigest()\n"),
+    "python auth attribute": ("a.py", "self._auth = OAuth2Session(client_id2)\n"),
+    "gitlab doc placeholder": ("a.md", "GITLAB_TOKEN=gl" + "pat-xxxxxxxxxxxxxxxxxxxx\n"),
+    "gitlab your token": ("a.md", "gl" + "pat-your-personal-access-token\n"),
+    "hf placeholder": ("a.md", "h" + "f_" + "x" * 34 + "\n"),
+    "turnkey word": ("a.md", "A turnkey-" + HEX * 2 + " setup.\n"),
+    "akid word": ("a.md", "AKIDS_ARE_WELCOME_HERE_TODAY\n"),
+    "azure placeholder": ("a.md", "AccountKey=<your-account-key>\n"),
     "minified line": ("a.html", "x" * 5000 + " to" + f"ken={A}\n"),
     "env example": (".env.example", "API_KEY=\n"),
     "environment.md": ("environment.md", "text\n"),
@@ -408,6 +459,35 @@ class AllowTest(Repo):
         self.write(".secret-guard-allow", "a.txt | github-token | fake value for tests\n")
         self.stage_leak(tail="  # secret-guard: allow fake value for tests")
         self.assertEqual(self.scan("--staged")[0], 3)
+
+
+class HookModeTest(Repo):
+    """--hook is the mode for runners like the pre-commit framework, which block on any non-zero code."""
+
+    def test_finding_fails_and_clean_passes(self):
+        self.write("a.txt", MUST_BLOCK["github token"][1])
+        self.git("add", "-A")
+        self.assertEqual(self.scan("--hook")[0], 3)
+        self.write("a.txt", "clean\n")
+        self.git("add", "-A")
+        self.assertEqual(self.scan("--hook")[0], 0)
+
+    def test_bad_arguments_do_not_block(self):
+        for extra in (["--no-such-flag"], ["--time-limit", "soon"]):
+            with self.subTest(extra):
+                self.assertEqual(self.scan("--hook", *extra)[0], 0)
+                self.assertEqual(self.scan("--staged", *extra)[0], 2)
+
+    def test_a_failed_scan_lets_the_commit_through(self):
+        outside = self.root.parent / (self.root.name + "-not-a-repo")
+        outside.mkdir()
+        result = subprocess.run([sys.executable, str(SCANNER), "--hook"], cwd=outside, env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("NOT checked", result.stderr)
+        result = subprocess.run([sys.executable, str(SCANNER), "--staged"], cwd=outside, env=self.env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
 
 
 class HistoryAndAllTest(Repo):

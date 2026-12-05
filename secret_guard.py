@@ -50,12 +50,39 @@ TOKEN_RULES = [(name, re.compile(pattern)) for name, pattern in [
     ("brevo-key", L + r"x(?:keysib|smtpsib)-[0-9a-f]{32,}"),
     ("ai-api-key", r"(?<![0-9A-Za-z_-])sk-(?:(?:ant|proj|svcacct|admin)-[0-9A-Za-z_-]{20,}|[0-9A-Za-z]{20,})"),
     ("jwt", r"(?<![0-9A-Za-z_-])eyJ[0-9A-Za-z_-]{10,}\.eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}"),
+    ("gitlab-token", L + r"gl(?:pat|ptt|dt|rt|cbt|oas|ft|soat|imt|agent)-[0-9A-Za-z_-]{20,}"),
+    ("huggingface-token", L + r"hf_[0-9A-Za-z]{34}(?![0-9A-Za-z])"),
+    ("npm-token", L + r"npm_[0-9A-Za-z]{36}(?![0-9A-Za-z])"),
+    ("pypi-token", L + r"pypi-(?:AgEIcHlwaS5vcmc|AgENdGVzdC5weXBpLm9yZw)[0-9A-Za-z_-]{50,}"),
+    ("digitalocean-token", L + r"do[opr]_v1_[0-9a-f]{64}(?![0-9a-f])"),
+    ("telegram-bot-token", r"(?<![0-9A-Za-z_])[0-9]{8,11}:AA[0-9A-Za-z_-]{33}(?![0-9A-Za-z_-])"),
+    ("discord-bot-token", r"(?<![0-9A-Za-z_./+-])[MNO][0-9A-Za-z_-]{23,25}\.[0-9A-Za-z_-]{6}\.[0-9A-Za-z_-]{27,38}(?![0-9A-Za-z_-])"),
+    ("shopify-token", L + r"shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}(?![0-9a-fA-F])"),
+    ("square-token", L + r"(?:sq0(?:atp-[0-9A-Za-z_-]{22}|csp-[0-9A-Za-z_-]{43})|EAAA[0-9A-Za-z_-]{60})(?![0-9A-Za-z_-])"),
+    ("hubspot-token", L + r"pat-(?:na|eu|ap)[0-9]-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])"),
+    ("mailgun-key", L + r"key-[0-9a-f]{32}(?![0-9a-f])"),
+    ("azure-storage-key", r"AccountKey=[0-9A-Za-z+/]{86}=="),
+    ("alibaba-key-id", L + r"LTAI(?=[0-9A-Za-z]{0,19}[0-9])[0-9A-Za-z]{12,20}(?![0-9A-Za-z])"),
+    ("tencent-key-id", L + r"AKID(?=[0-9A-Za-z]{0,39}[0-9])[0-9A-Za-z]{13,40}(?![0-9A-Za-z])"),
+    ("webhook-url", r"(?:\.webhook\.office\.com/webhookb2/[^\s\"'<>]{20,}|outlook\.office(?:365)?\.com/webhook/[^\s\"'<>]{20,}|"
+                    r"logic\.azure\.com[:/][^\s\"'<>]{0,300}?/workflows/[^\s\"'<>]{0,300}?[?&]sig=[0-9A-Za-z_%-]{20,}|"
+                    r"hooks\.zapier\.com/hooks/catch/[0-9]+/[0-9A-Za-z]{4,}|"
+                    r"discord(?:app)?\.com/api/webhooks/[0-9]{5,}/[0-9A-Za-z_-]{20,})"),
 ]]
 # Text inside JSON, notebooks and URLs: \n or %3D glued to a token would hide where it starts.
 ESCAPES = re.compile(r"\\+[nrt]|%(?:3[ADad]|2[02Cc]|26)")
 
 BEARER = re.compile(r"(?<![A-Za-z])(?:Bearer|Basic|(?-i:Token))[ \t]{1,4}([0-9A-Za-z._~+/=-]{20,})", re.I)
-CLI_TOKEN = re.compile(r"--(?:token|password|api-key|secret)[ =]{1,3}[\"']?([^\s\"']{12,})", re.I)
+CLI_TOKEN = re.compile(r"--(?:token|password|api-key|secret|access-token)[ =]{1,3}[\"']?([^\s\"']{12,})", re.I)
+# Passwords on a command line: curl -u user:pass, wget --password, docker login -p, sshpass -p,
+# kubectl create secret --from-literal=key=value, and npm's _authToken / _password lines.
+CLI_PASSWORD = re.compile(
+    r"(?:\bcurl\b[^\n]{0,200}?(?:(?<![\w-])-u\s{0,3}|--(?:proxy-)?user[ =]{1,3})[\"']?[^\s:\"'@]{1,64}:([^\s\"'@]{6,200})"
+    r"|\bwget\b[^\n]{0,200}?--(?:http-|ftp-|proxy-)?password[ =]{1,3}[\"']?([^\s\"']{6,200})"
+    r"|\b(?:docker|podman|helm)\b[^\n]{0,60}?\blogin\b[^\n]{0,200}?(?<![\w-])(?:-p|--password)[ =]{1,3}[\"']?([^\s\"'-][^\s\"']{5,199})"
+    r"|\bsshpass\s{1,3}-p\s{0,3}[\"']?([^\s\"']{6,200})"
+    r"|\bcreate\s{1,3}secret\b[^\n]{0,200}?--from-literal[ =]{1,3}[\"']?[\w.-]{1,64}=([^\s\"']{6,200})"
+    r"|(?:^\s{0,8}|(?<=:))_(?:authToken|auth|password)\s{0,3}=\s{0,3}[\"']?([^\s\"']{8,400}))")
 URL_PASSWORD = re.compile(r"://[^\s/:@\"'<>]{0,200}:([^\s/@\"'<>]{4,200})@([^\s/:?\"'<>]{0,100})")
 # Passwords set in SQL: CREATE USER ... PASSWORD '...', ALTER USER ... IDENTIFIED BY '...'.
 SQL_PASSWORD = re.compile(r"(?<![A-Za-z_])(?:PASSWORD|IDENTIFIED\s{1,3}BY)\s{1,3}'([^'\s]{6,200})'", re.I)
@@ -168,10 +195,14 @@ def url_password(match):
 
 def rules_for(line):
     clean = ESCAPES.sub(" ", line)
-    hits = [name for name, pattern in TOKEN_RULES if pattern.search(clean)]
+    hits = [name for name, pattern in TOKEN_RULES
+            if any(not PLACEHOLDER.search(m.group(0)) for m in pattern.finditer(clean))]
     if any(is_literal(m.group(1)) and looks_random(m.group(1)) for m in BEARER.finditer(clean)):
         hits.append("auth-header")
     if any(is_literal(m.group(1)) and looks_random(m.group(1)) for m in CLI_TOKEN.finditer(clean)):
+        hits.append("cli-secret")
+    elif any(is_literal(v) and looks_random(v) and not re.search(r"[()]|/(?:tcp|udp)$", v)
+             for m in CLI_PASSWORD.finditer(clean) for v in m.groups() if v):
         hits.append("cli-secret")
     if any(url_password(m) for m in URL_PASSWORD.finditer(line)):
         hits.append("url-password")
@@ -350,13 +381,15 @@ def show(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Stop secrets from getting into git.")
+    parser = argparse.ArgumentParser(description="Stop secrets from getting into git.", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--staged", action="store_true")
+    mode.add_argument("--hook", action="store_true", help="--staged for a hook runner: only a finding fails")
     mode.add_argument("--history", nargs="?", const="", metavar="BASE")
     mode.add_argument("--all", action="store_true")
     parser.add_argument("--time-limit", type=int, help=f"seconds, 0 for none (default: {TIME_LIMIT} for --staged, none otherwise)")
     args = parser.parse_args()
+    args.staged = args.staged or args.hook
     if args.time_limit is None:
         args.time_limit = TIME_LIMIT if args.staged else 0
 
@@ -397,11 +430,21 @@ if __name__ == "__main__":
             stream.reconfigure(errors="backslashreplace")
         except AttributeError:
             pass
+    # Under --hook (pre-commit framework and similar runners) every failure of the scan itself
+    # lets the commit through with a warning, because those runners block on any non-zero code.
+    failed = 0 if "--hook" in sys.argv[1:] else 2
     try:
-        sys.exit(main())
+        code = main()
+    except SystemExit as exit_:  # argparse rejected the arguments
+        code = None if failed == 0 and exit_.code not in (0, None) else exit_.code
+        if code is not None:
+            raise
     except ScanError as error:
         print(f"secret-guard: scan failed: {error}", file=sys.stderr)
-        sys.exit(2)
     except Exception as error:  # A traceback could print the scanned line: show only the type.
         print(f"secret-guard: scan failed: {type(error).__name__}", file=sys.stderr)
-        sys.exit(2)
+    else:
+        sys.exit(code)
+    if not failed:
+        print("secret-guard: WARNING: the check did not run, the commit was NOT checked", file=sys.stderr)
+    sys.exit(failed)
