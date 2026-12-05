@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""secret-guard: a pre-commit hook that stops secrets from getting into git.
+Standard library only, no network, reads nothing outside git.
+
+  secret_guard.py --staged          what is about to be committed (the pre-commit hook)
+  secret_guard.py --history [BASE]  every commit on every branch, or only those after BASE
+  secret_guard.py --all             every tracked file as of HEAD
+
+Exit codes: 0 clean, 3 possible secret, anything else the scan failed. Python itself exits with 1
+on a crash and 2 on a usage error, so a finding gets a code of its own: the hook from install.sh
+blocks the commit only on 3, and a broken or slow scanner never stops work.
+
+A finding shows the file, the line number and the rule. It never shows the line or the value:
+hook output ends up in terminals, logs and the context of coding agents.
+
+False positive: add a line to .git/info/secret-guard-allow (local, never committed):
+  <exact path> | <rule> | <reason>
+"""
+import argparse
+import os
+import re
+import signal
+import subprocess
+import sys
+
+ALLOW_FILE = "info/secret-guard-allow"
+FOUND = 3
+TIME_LIMIT = 60  # seconds, for --staged only: the hook lets the commit through when the scan takes longer
+
+# --- Rules --------------------------------------------------------------------------------------
+# Formats that are a secret whatever the variable is called. The left guards replace \b where
+# \b would let a regex retry at every position of a long run of the same characters.
+L = r"(?<![0-9A-Za-z_/+])"
+TOKEN_RULES = [(name, re.compile(pattern)) for name, pattern in [
+    ("private-key", r"-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----(?:(?:\\+n)?\s*[\"'`,]?\s*\+?\s*$|\s{0,3}[A-Za-z0-9+/=]{20,})"),
+    ("gcp-key-id", r"private_key_id\\?[\"']?\s{0,3}[:=]\s{0,3}\\?[\"']?[0-9a-f]{40}(?![0-9a-f])"),
+    ("google-api-key", L + r"AIza[0-9A-Za-z_-]{35}"),
+    ("google-oauth", L + r"(?:GOCSPX-[0-9A-Za-z_-]{20,}|1//0[0-9A-Za-z_-]{25,}|ya29\.[0-9A-Za-z_-]{20,})"),
+    ("aws-key-id", L + r"(?:AKIA|ASIA)(?![0-9A-Z]{9}EXAMPLE(?![0-9A-Z]))[0-9A-Z]{16}(?![0-9A-Z])"),
+    ("aws-secret", r"(?i:aws_?secret_?(?:access_?)?key)[\"']?\W{1,6}[0-9A-Za-z/+]{40}(?![0-9A-Za-z/+])"),
+    ("slack-token", L + r"(?:xox[a-z]-(?=[A-Za-z%-]{0,40}[0-9])[0-9A-Za-z%-]{10,}|xapp-[0-9A-Za-z-]{10,})"),
+    ("slack-webhook", r"hooks\.slack\.com/(?:services|workflows|triggers)/[0-9A-Za-z]+/[0-9A-Za-z]+/[0-9A-Za-z]{8,}"),
+    ("github-token", L + r"(?:gh[pousr]_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{30,})"),
+    ("asana-token", r"(?<![0-9/])[0-9]/[0-9]{10,}(?:/[0-9]{10,})?:[0-9a-f]{32}(?![0-9a-f])"),
+    ("stripe-key", L + r"(?:(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|whsec_[0-9A-Za-z+/=]{16,})"),
+    ("sendgrid-key", L + r"SG\.[0-9A-Za-z_-]{22}\.[0-9A-Za-z_-]{43}"),
+    ("payment-key", r"(?<![A-Za-z])(?i:(?:paypal|adyen|braintree)_?(?:api_?|secret_?|private_?|merchant_?|hmac_?)?key)"
+                    r"[\"']?\W{1,6}(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9A-Za-z_-]{32,})"),
+    ("meta-token", L + r"EAA[0-9A-Za-z]{60,}"),
+    ("brevo-key", L + r"x(?:keysib|smtpsib)-[0-9a-f]{32,}"),
+    ("ai-api-key", r"(?<![0-9A-Za-z_-])sk-(?:(?:ant|proj|svcacct|admin)-[0-9A-Za-z_-]{20,}|[0-9A-Za-z]{20,})"),
+    ("jwt", r"(?<![0-9A-Za-z_-])eyJ[0-9A-Za-z_-]{10,}\.eyJ[0-9A-Za-z_-]{10,}\.[0-9A-Za-z_-]{10,}"),
+]]
+# Text inside JSON, notebooks and URLs: \n or %3D glued to a token would hide where it starts.
+ESCAPES = re.compile(r"\\+[nrt]|%(?:3[ADad]|2[02Cc]|26)")
+
+BEARER = re.compile(r"(?<![A-Za-z])(?:Bearer|Basic|(?-i:Token))[ \t]{1,4}([0-9A-Za-z._~+/=-]{20,})", re.I)
+CLI_TOKEN = re.compile(r"--(?:token|password|api-key|secret)[ =]{1,3}[\"']?([^\s\"']{12,})", re.I)
+URL_PASSWORD = re.compile(r"://[^\s/:@\"'<>]{0,200}:([^\s/@\"'<>]{4,200})@([^\s/:?\"'<>]{0,100})")
+# Passwords set in SQL: CREATE USER ... PASSWORD '...', ALTER USER ... IDENTIFIED BY '...'.
+SQL_PASSWORD = re.compile(r"(?<![A-Za-z_])(?:PASSWORD|IDENTIFIED\s{1,3}BY)\s{1,3}'([^'\s]{6,200})'", re.I)
+# Hosts of a local or docker-compose database, where user:password are dev defaults.
+LOCAL_HOST = re.compile(r"^(?:localhost|127\.0\.0\.1|db|postgres|mysql|redis|host\.docker\.internal)$", re.I)
+
+# A name that holds a secret, then a separator. The value is parsed separately after it.
+KEY = (r"(?P<key>secret(?:key)?|passw(?:or)?d|passphrase|pwd|(?<![A-Za-z])pass|(?-i:(?<=[a-z])Pass)|token|"
+       r"api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|signing[_-]?key|encryption[_-]?key|"
+       r"credential)(?-i:(?![a-jl-rt-z]))s?")
+TAIL = r"(?P<tail>[_-][0-9A-Za-z_-]{0,60}|(?-i:[A-Z])[0-9A-Za-z_]{0,60}|[0-9]{0,6})"
+ANNOTATION = (r"(?:\s{0,3}:\s{0,3}(?:typing\.)?(?:(?:Final|ClassVar|Optional)\[)?(?:str|string|SecretStr)\]?"
+              r"(?:\s{0,3}\|\s{0,3}None)?(?=\s{0,3}=))?")
+ASSIGN = re.compile(KEY + TAIL + r"\\?[\"']?\]?" + ANNOTATION + r"\s{0,3}(?::=|=>|={1,3}|:)\s{0,3}", re.I)
+NOT_SECRET_NAME = re.compile(
+    r"(?:^|[_-])(?:id|ids|name|path|file|dir|url|uri|ref|version|type|count|limit|expir\w*|at|in|column|"
+    r"field|var|env|length|len|size|header|hash|hashes|endpoint|host|server|prefix|arn|scope|sha[0-9]*|"
+    r"page)$|(?-i:(?:Id|Name|Path|File|Url|Uri|Version|Type|"
+    r"Count|Limit|Length|Header|Hash)$)", re.I)
+QUOTED = re.compile(r"[rbfuRBFU]{0,2}(\"\"\"|'''|[\"'`])(.{0,400}?)\1")
+LOOKUP = re.compile(r"(?:getenv|environ\.get|env\.get|env_var|setdefault)\(\s{0,3}([\"'])[^\"']{0,200}\1\s{0,3},\s{0,3}([\"'])([^\"']{0,400})\2")
+FALLBACK = re.compile(r"(?:(?<![A-Za-z])or|\|\||\?\?)\s{0,3}([\"'`])([^\"'`]{8,400})\1")
+PLACEHOLDER = re.compile(
+    r"your[_-]|[_-]here(?![A-Za-z])|example|placeholder|change[_-]?me|replace[_-]?me|redacted|dummy|"
+    r"x{6,}|\*{3,}|\.{3}|<[A-Za-z][\w -]{0,40}>|^(?:test|fake|none|null|true|false|undefined)$|^\$[0-9]", re.I)
+REFERENCE = re.compile(
+    r"^\$[A-Za-z_({]|^%[A-Za-z_(]|\$\{|\{\{|^\{[A-Za-z_][\w.\[\]]*\}$|^projects/[^/]+/secrets/|^op://|"
+    r"^(?:https?|gs)://[^@]*$|^[./~][\w./-]*/|^[\w./~-]+\.(?:json|pem|key|txt|env|ya?ml)$")
+# Names, not values: snake_case or kebab-case words with short numbers (next_token123,
+# bq-db-password-v3, prod-scope-2024a), a.column, a dev default like postgres123, a UUID, a git sha.
+IDENTIFIER = re.compile(
+    r"^[a-z]+[0-9]{0,4}(?:[_-](?:[a-z]+[0-9]{0,4}|v?[0-9]{1,4}[a-z]?))*$|^[a-z][a-z0-9_]{0,9}\.[a-z_][a-z0-9_]*$|"
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^[0-9a-f]{40}$|^[0-9a-f]{64}$|^arn:")
+# Tokens that identify something rather than grant access.
+NOT_SECRET_TOKEN = re.compile(r"(?:app|event|idempotency|commit|page|next|nextpage|continuation|request|trace|"
+                              r"run|model|sync|cursor|max|num|total|csrf|xsrf)[_-]?$", re.I)
+STRONG = re.compile(r"(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])")
+MAX_ASSIGN_LINE = 5000  # minified JS is full of token=...; longer lines get only the format rules
+
+SAFE_ENV = re.compile(r"\.(?:example|sample|template|dist)$")
+FILE_RULE = re.compile(
+    r"(?:^|/)(?:\.env(?:\..+)?|\.envrc|[^/]+\.env(?:\.(?:local|prod|production|stage|dev|test))?|"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)|[^/]+\.(?:pem|key|p12|pfx|jks|keystore|ppk)|"
+    r"credentials\.json|client_secret[^/]*\.json|service[_-]?account[^/]*\.json|\.netrc|\.pypirc|\.pgpass)$",
+    re.I | re.S)
+
+
+def looks_random(value):
+    """Letters and digits mixed: a key, not a word or a number."""
+    return bool(re.search(r"[A-Za-z]", value) and re.search(r"[0-9]", value))
+
+
+def is_literal(value):
+    return not (PLACEHOLDER.search(value) or REFERENCE.search(value))
+
+
+def parse_value(rest):
+    """(value, quoted) right after a separator."""
+    lookup = LOOKUP.search(rest[:300])
+    if lookup:
+        return lookup.group(3), True
+    found = QUOTED.match(rest)
+    if found:
+        return found.group(2), True
+    if rest[:1] in "\"'`":  # a string that continues on the next line
+        return re.split(r"[\s,;\"'`]", rest[1:], maxsplit=1)[0], True
+    fallback = FALLBACK.search(rest[:300])
+    if fallback:
+        return fallback.group(2), True
+    # Stop at the quote or bracket that closes an enclosing string, as in a DSN inside quotes,
+    # and drop a trailing \n that belongs to the string around the config line.
+    value = re.split(r"[\s,;\"'`)]", rest, maxsplit=1)[0]
+    return re.sub(r"(?:\\[nrt])+$", "", value), False
+
+
+def assigned_secret(line):
+    for match in ASSIGN.finditer(line):
+        if NOT_SECRET_NAME.search(match.group("tail") or ""):
+            continue
+        # Adjust app and event tokens identify an app; they are in every build of it.
+        if (match.group("key").lower() == "token"
+                and NOT_SECRET_TOKEN.search(line[max(0, match.start() - 14):match.start()])):
+            continue
+        password_name = bool(re.match(r"pass|pwd", match.group("key"), re.I))
+        value, quoted = parse_value(line[match.end():match.end() + 1000])
+        if not value or not is_literal(value) or " " in value:
+            continue
+        # A quoted single word with digits ("shortpw12") stays suspect; names with separators do not.
+        if IDENTIFIER.match(value) and (not quoted or not re.fullmatch(r"[a-z]+[0-9]{0,4}", value)):
+            continue
+        if quoted and "{" in value and "}" in value:  # an f-string or template
+            continue
+        if quoted and len(value) >= (8 if password_name else 16) and looks_random(value):
+            return True
+        # Unquoted code such as obj.attr, call() or items[0] is an expression, not a value.
+        if not quoted and not re.search(r"[()\[\]{}]", value) and looks_random(value):
+            # 8 is enough for a password with upper, lower and digits, as in a DSN.
+            if len(value) >= (10 if password_name else 12) or (password_name and len(value) >= 8 and STRONG.match(value)):
+                return True
+    return False
+
+
+def url_password(match):
+    """user:password@ - except the defaults and examples of docs and docker-compose (letters only)."""
+    value = match.group(1)
+    if LOCAL_HOST.match(match.group(2)) and not STRONG.match(value):
+        return False
+    return is_literal(value) and not re.match(r"[{$%<]", value) and not re.fullmatch(r"[A-Za-z_-]{1,12}", value)
+
+
+def rules_for(line):
+    clean = ESCAPES.sub(" ", line)
+    hits = [name for name, pattern in TOKEN_RULES if pattern.search(clean)]
+    if any(is_literal(m.group(1)) and looks_random(m.group(1)) for m in BEARER.finditer(clean)):
+        hits.append("auth-header")
+    if any(is_literal(m.group(1)) and looks_random(m.group(1)) for m in CLI_TOKEN.finditer(clean)):
+        hits.append("cli-secret")
+    if any(url_password(m) for m in URL_PASSWORD.finditer(line)):
+        hits.append("url-password")
+    if any(is_literal(m.group(1)) and looks_random(m.group(1)) for m in SQL_PASSWORD.finditer(clean)):
+        hits.append("sql-password")
+    if not hits and len(line) <= MAX_ASSIGN_LINE and assigned_secret(line):
+        hits.append("assigned-secret")
+    return hits
+
+
+# --- Git ----------------------------------------------------------------------------------------
+class ScanError(Exception):
+    pass
+
+
+# Settings that change what a diff or a path looks like are pinned, so that no user config,
+# attribute or environment variable can hide an added line.
+GIT = ["git", "--no-replace-objects", "-c", "core.precomposeunicode=false", "-c", "core.quotepath=true",
+       "-c", "diff.orderFile=", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+       "-c", "diff.relative=false"]
+DIFF_ARGS = ["-p", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv",
+             "--no-renames", "--text", "--ignore-submodules=all", "--diff-filter=ACMT", "-O/dev/null"]
+HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+ENV = {k: v for k, v in os.environ.items()
+       if k not in ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS",
+                    "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS", "GIT_REPLACE_REF_BASE")}
+
+
+def git(*args, ok=(0,)):
+    result = subprocess.run(GIT + list(args), capture_output=True, env=ENV)
+    if result.returncode not in ok:
+        # git's stderr may quote file content, so only the subcommand and the code are reported.
+        raise ScanError(f"git {args[0]} failed with code {result.returncode}")
+    return result.stdout
+
+
+def changed_paths(diff):
+    """Paths in patch order. A type change prints two sections, so it is listed twice."""
+    fields = [os.fsdecode(f) for f in git(*diff, "--name-status", "-z", *DIFF_ARGS[3:]).split(b"\0")[:-1]]
+    paths = []
+    for status, path in zip(fields[::2], fields[1::2]):
+        paths += [path, path] if status == "T" else [path]
+    return paths
+
+
+def scan_diff(diff, where, found):
+    """diff: a git diff command up to its revisions. Scans names and added lines."""
+    paths = changed_paths(diff)
+    for path in set(paths):
+        check_name(path, where, found)
+    section = -1
+    number = removed = added = 0
+    for raw in git(*diff, *DIFF_ARGS).split(b"\n"):
+        if removed or added:  # inside a hunk, the counts from its header say what each line is
+            if raw.startswith(b"+") and added:
+                check_line(paths[section], number, raw[1:], where, found)
+                number += 1
+                added -= 1
+            elif raw.startswith(b"-") and removed:
+                removed -= 1
+            elif raw.startswith(b" "):
+                number += 1
+                added, removed = max(added - 1, 0), max(removed - 1, 0)
+            elif not raw.startswith(b"\\"):
+                raise ScanError("unexpected line inside a hunk")
+        elif raw.startswith(b"diff --git "):
+            section += 1
+        elif raw.startswith(b"@@ "):
+            hunk = HUNK.match(raw)
+            old = re.match(rb"^@@ -\d+(?:,(\d+))?", raw)
+            if not hunk or section < 0:
+                raise ScanError("unreadable hunk header")
+            number = int(hunk.group(1))
+            added = int(hunk.group(2)) if hunk.group(2) is not None else 1
+            removed = int(old.group(1)) if old.group(1) is not None else 1
+    if section + 1 != len(paths):
+        raise ScanError("the patch and the list of changed files disagree")
+
+
+def check_name(path, where, found):
+    if FILE_RULE.search(path) and not SAFE_ENV.search(path):
+        found.add((where, path, 0, "sensitive-file"))
+    if rules_for(path):
+        found.add((where, path, 0, "secret-in-name"))
+
+
+def check_line(path, number, raw, where, found):
+    # Dropping NUL bytes turns UTF-16 text with Latin characters into readable ASCII.
+    line = raw.replace(b"\0", b"").decode("utf-8", "replace")
+    for rule in rules_for(line):
+        found.add((where, path, number, rule))
+
+
+def scan_staged(found):
+    scan_diff(["diff", "--cached"], "", found)
+    # While merging, a line is new only if no parent has it: lines that come from the other
+    # branch were checked when they were committed there.
+    merge_heads = git("rev-parse", "-q", "--verify", "MERGE_HEAD", ok=(0, 1)).split()
+    for head in merge_heads:
+        other = set()
+        scan_diff(["diff", "--cached", head.decode()], "", other)
+        found &= other
+
+
+def scan_history(base, found):
+    if git("rev-parse", "--is-shallow-repository").strip() == b"true":
+        raise ScanError("shallow clone: older commits are missing, run git fetch --unshallow")
+    if base:
+        base = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").decode().strip()
+        revisions = ["HEAD", "--not", base]
+    else:
+        revisions = ["--all"]
+    commits = git("rev-list", "--parents", *revisions).decode().splitlines()
+    if not commits:
+        raise ScanError("no commits to scan")
+    for line in commits:
+        commit, *parents = line.split()
+        if len(parents) < 2:
+            scan_diff(["diff-tree", "-r", "--root", "--no-commit-id", commit], commit[:10], found)
+            continue
+        per_parent = []
+        for parent in parents:
+            hits = set()
+            scan_diff(["diff-tree", "-r", parent, commit], commit[:10], hits)
+            per_parent.append(hits)
+        found |= set.intersection(*per_parent)
+
+
+def scan_all(found):
+    entries = [e for e in git("ls-tree", "-r", "-z", "--full-tree", "HEAD").split(b"\0") if e]
+    blobs = []
+    for entry in entries:
+        meta, raw_path = entry.split(b"\t", 1)
+        _, kind, sha = meta.decode().split()
+        if kind == "blob":
+            path = os.fsdecode(raw_path)
+            check_name(path, "", found)
+            blobs.append((path, sha))
+    # One git process for all contents instead of one per file.
+    batch = subprocess.run(GIT + ["cat-file", "--batch"], input="".join(f"{sha}\n" for _, sha in blobs).encode(),
+                           capture_output=True, env=ENV)
+    if batch.returncode:
+        raise ScanError("git cat-file failed")
+    data, at = batch.stdout, 0
+    for path, sha in blobs:
+        end = data.index(b"\n", at)
+        size = int(data[at:end].split()[2])
+        content = data[end + 1:end + 1 + size]
+        at = end + 2 + size
+        for number, raw in enumerate(content.split(b"\n"), 1):
+            check_line(path, number, raw, "", found)
+
+
+def load_allow():
+    path = os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir").rstrip(b"\n")), ALLOW_FILE)
+    if not os.path.exists(path):
+        return set()
+    allowed = set()
+    with open(path, encoding="utf-8-sig") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = [part.strip() for part in line.rsplit("|", 2)]
+            if len(parts) != 3 or not all(parts):
+                print(f"secret-guard: .git/{ALLOW_FILE}:{number} ignored, expected '<path> | <rule> | <reason>'",
+                      file=sys.stderr)
+                continue
+            allowed.add((parts[0], parts[1]))
+    return allowed
+
+
+def show(path):
+    if rules_for(path) or ASSIGN.search(path):
+        return "<file name hidden: it may hold a secret>"
+    return path if path.isprintable() else ascii(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Stop secrets from getting into git.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--staged", action="store_true")
+    mode.add_argument("--history", nargs="?", const="", metavar="BASE")
+    mode.add_argument("--all", action="store_true")
+    parser.add_argument("--time-limit", type=int, help=f"seconds, 0 for none (default: {TIME_LIMIT} for --staged, none otherwise)")
+    args = parser.parse_args()
+    if args.time_limit is None:
+        args.time_limit = TIME_LIMIT if args.staged else 0
+
+    if args.time_limit and hasattr(signal, "SIGALRM"):
+        def too_slow(*_):
+            raise ScanError(f"the scan took longer than {args.time_limit} s")
+        signal.signal(signal.SIGALRM, too_slow)
+        signal.alarm(args.time_limit)
+
+    # Paths printed by git are relative to the top directory, so run from there.
+    os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")))
+    allowed = load_allow()
+    found = set()
+    if args.staged:
+        scan_staged(found)
+    elif args.history is not None:
+        scan_history(args.history, found)
+    else:
+        scan_all(found)
+    if hasattr(signal, "SIGALRM"):
+        signal.alarm(0)
+
+    findings = sorted(f for f in found if (f[1], f[3]) not in allowed)
+    for where, path, number, rule in findings:
+        print(f"{where + ' ' if where else ''}{show(path)}{':' + str(number) if number else ''}  [{rule}]")
+    if findings:
+        print(f"\nsecret-guard: {len(findings)} possible secret(s). Values are hidden on purpose.")
+        print("Real secret: take it out and load it from the environment or a secret manager.")
+        print("Already pushed: revoke it first. Deleting the line does not remove it from history.")
+        print(f"False positive: add '<path> | <rule> | <reason>' to .git/{ALLOW_FILE}")
+        return FOUND
+    return 0
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except AttributeError:
+            pass
+    try:
+        sys.exit(main())
+    except ScanError as error:
+        print(f"secret-guard: scan failed: {error}", file=sys.stderr)
+        sys.exit(2)
+    except Exception as error:  # A traceback could print the scanned line: show only the type.
+        print(f"secret-guard: scan failed: {type(error).__name__}", file=sys.stderr)
+        sys.exit(2)
