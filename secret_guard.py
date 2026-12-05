@@ -14,9 +14,12 @@ A finding shows the file, the line number and the rule. It never shows the line 
 hook output ends up in terminals, logs and the context of coding agents.
 
 False positive: add a line to .git/info/secret-guard-allow (local, never committed):
-  <exact path> | <rule> | <reason>
+  fp:<16 hex from the finding line> | <reason>     only that exact value, in any file
+  <exact path> | <rule> | <reason>                 that rule in that whole file
 """
 import argparse
+import hashlib
+import hmac
 import os
 import re
 import signal
@@ -24,6 +27,8 @@ import subprocess
 import sys
 
 ALLOW_FILE = "info/secret-guard-allow"
+KEY_FILE = "info/secret-guard-key"
+FP_ENTRY = re.compile(r"fp:([0-9a-f]{16})\s*\|\s*(\S.*)", re.S)
 FOUND = 3
 TIME_LIMIT = 60  # seconds, for --staged only: the hook lets the commit through when the scan takes longer
 
@@ -176,13 +181,13 @@ def assigned_secret(line):
         if quoted and "{" in value and "}" in value:  # an f-string or template
             continue
         if quoted and len(value) >= (8 if password_name else 16) and looks_random(value):
-            return True
+            return value
         # Unquoted code such as obj.attr, call() or items[0] is an expression, not a value.
         if not quoted and not re.search(r"[()\[\]{}]", value) and looks_random(value):
             # 8 is enough for a password with upper, lower and digits, as in a DSN.
             if len(value) >= (10 if password_name else 12) or (password_name and len(value) >= 8 and STRONG.match(value)):
-                return True
-    return False
+                return value
+    return None
 
 
 def url_password(match):
@@ -194,23 +199,71 @@ def url_password(match):
 
 
 def rules_for(line):
+    """[(rule, matched secret text)], one entry per rule. The text is for fingerprints only."""
     clean = ESCAPES.sub(" ", line)
-    hits = [name for name, pattern in TOKEN_RULES
-            if any(not PLACEHOLDER.search(m.group(0)) for m in pattern.finditer(clean))]
-    if any(is_literal(m.group(1)) and looks_random(m.group(1)) for m in BEARER.finditer(clean)):
-        hits.append("auth-header")
-    if any(is_literal(m.group(1)) and looks_random(m.group(1)) for m in CLI_TOKEN.finditer(clean)):
-        hits.append("cli-secret")
-    elif any(is_literal(v) and looks_random(v) and not re.search(r"[()]|/(?:tcp|udp)$", v)
-             for m in CLI_PASSWORD.finditer(clean) for v in m.groups() if v):
-        hits.append("cli-secret")
-    if any(url_password(m) for m in URL_PASSWORD.finditer(line)):
-        hits.append("url-password")
-    if any(is_literal(m.group(1)) and looks_random(m.group(1)) for m in SQL_PASSWORD.finditer(clean)):
-        hits.append("sql-password")
-    if not hits and len(line) <= MAX_ASSIGN_LINE and assigned_secret(line):
-        hits.append("assigned-secret")
+    hits = []
+    for name, pattern in TOKEN_RULES:
+        value = next((m.group(0) for m in pattern.finditer(clean) if not PLACEHOLDER.search(m.group(0))), None)
+        if value is not None:
+            hits.append((name, value))
+    value = next((m.group(1) for m in BEARER.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))), None)
+    if value is not None:
+        hits.append(("auth-header", value))
+    value = next((m.group(1) for m in CLI_TOKEN.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))), None)
+    if value is None:
+        value = next((v for m in CLI_PASSWORD.finditer(clean) for v in m.groups()
+                      if v and is_literal(v) and looks_random(v) and not re.search(r"[()]|/(?:tcp|udp)$", v)), None)
+    if value is not None:
+        hits.append(("cli-secret", value))
+    value = next((m.group(1) for m in URL_PASSWORD.finditer(line) if url_password(m)), None)
+    if value is not None:
+        hits.append(("url-password", value))
+    value = next((m.group(1) for m in SQL_PASSWORD.finditer(clean) if is_literal(m.group(1)) and looks_random(m.group(1))), None)
+    if value is not None:
+        hits.append(("sql-password", value))
+    if not hits and len(line) <= MAX_ASSIGN_LINE:
+        value = assigned_secret(line)
+        if value:
+            hits.append(("assigned-secret", value))
     return hits
+
+
+# --- Fingerprints -------------------------------------------------------------------------------
+_key = []  # the key is read once per run; [None] when it cannot be had
+
+
+def fingerprint_key():
+    """Random local key from <git common dir>/info/secret-guard-key, created on first use (0600).
+    None when it cannot be read or created: fingerprints are then left out."""
+    if _key:
+        return _key[0]
+    key = None
+    try:
+        path = os.path.join(os.path.abspath(os.fsdecode(git("rev-parse", "--git-common-dir").rstrip(b"\n"))), KEY_FILE)
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as handle:
+                    handle.write(os.urandom(32).hex() + "\n")
+            except FileExistsError:  # another process created it first
+                pass
+        with open(path, encoding="ascii") as handle:
+            text = handle.read().strip()
+        if re.fullmatch(r"[0-9a-f]{64}", text):
+            key = text.encode("ascii")
+    except (OSError, ValueError, ScanError):
+        key = None
+    _key.append(key)
+    return key
+
+
+def fingerprint(value):
+    """'fp:' + 16 hex chars of HMAC-SHA256(key, value), or '' when there is no key."""
+    key = fingerprint_key()
+    if key is None:
+        return ""
+    return "fp:" + hmac.new(key, value.encode("utf-8", "surrogateescape"), hashlib.sha256).hexdigest()[:16]
 
 
 # --- Git ----------------------------------------------------------------------------------------
@@ -295,16 +348,16 @@ def scan_diff(diff, where, found):
 
 def check_name(path, where, found):
     if FILE_RULE.search(path) and not SAFE_ENV.search(path):
-        found.add((where, path, 0, "sensitive-file"))
+        found.add((where, path, 0, "sensitive-file", fingerprint(path)))
     if rules_for(path):
-        found.add((where, path, 0, "secret-in-name"))
+        found.add((where, path, 0, "secret-in-name", fingerprint(path)))
 
 
 def check_line(path, number, raw, where, found):
     # Dropping NUL bytes turns UTF-16 text with Latin characters into readable ASCII.
     line = raw.replace(b"\0", b"").decode("utf-8", "replace")
-    for rule in rules_for(line):
-        found.add((where, path, number, rule))
+    for rule, value in rules_for(line):
+        found.add((where, path, number, rule, fingerprint(value)))
 
 
 def scan_staged(found):
@@ -368,21 +421,26 @@ def scan_all(found):
 
 
 def load_allow():
+    """(set of (path, rule), set of 'fp:...' strings)."""
     path = os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir").rstrip(b"\n")), ALLOW_FILE)
     if not os.path.exists(path):
-        return set()
-    allowed = set()
+        return set(), set()
+    allowed, values = set(), set()
     with open(path, encoding="utf-8-sig") as handle:
         for number, line in enumerate(handle, 1):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
+            entry = FP_ENTRY.fullmatch(line.strip())
+            if entry:
+                values.add("fp:" + entry.group(1))
+                continue
             parts = [part.strip() for part in line.rsplit("|", 2)]
             if len(parts) != 3 or not all(parts):
-                print(f"secret-guard: .git/{ALLOW_FILE}:{number} ignored, expected '<path> | <rule> | <reason>'",
-                      file=sys.stderr)
+                print(f"secret-guard: .git/{ALLOW_FILE}:{number} ignored, expected "
+                      "'fp:<16 hex> | <reason>' or '<path> | <rule> | <reason>'", file=sys.stderr)
                 continue
             allowed.add((parts[0], parts[1]))
-    return allowed
+    return allowed, values
 
 
 def show(path):
@@ -416,7 +474,7 @@ def main():
             and git("config", "--get", "secretguard.enabled", ok=(0, 1, 128)).strip()):  # an empty value is not explicit
         print("secret-guard: off in this repository (git config secretguard.enabled false)", file=sys.stderr)
         return 0  # only an explicit false; unset, true or an invalid value (code 128) keep the scan on
-    allowed = load_allow()
+    allowed, allowed_values = load_allow()
     found = set()
     if args.staged:
         scan_staged(found)
@@ -427,14 +485,19 @@ def main():
     if hasattr(signal, "SIGALRM"):
         signal.alarm(0)
 
-    findings = sorted(f for f in found if (f[1], f[3]) not in allowed)
-    for where, path, number, rule in findings:
-        print(f"{where + ' ' if where else ''}{show(path)}{':' + str(number) if number else ''}  [{rule}]")
+    findings = sorted(f for f in found if (f[1], f[3]) not in allowed and not (f[4] and f[4] in allowed_values))
+    for where, path, number, rule, fp in findings:
+        print(f"{where + ' ' if where else ''}{show(path)}{':' + str(number) if number else ''}  [{rule}]"
+              f"{'  ' + fp if fp else ''}")
     if findings:
         print(f"\nsecret-guard: {len(findings)} possible secret(s). Values are hidden on purpose.")
         print("Real secret: take it out and load it from the environment or a secret manager.")
         print("Already pushed: revoke it first. Deleting the line does not remove it from history.")
-        print(f"False positive: add '<path> | <rule> | <reason>' to .git/{ALLOW_FILE}")
+        if any(f[4] for f in findings):
+            print(f"False positive: add 'fp:<16 hex from the line> | <reason>' to .git/{ALLOW_FILE} (that exact value only),")
+            print("  or '<path> | <rule> | <reason>' (that rule in the whole file).")
+        else:
+            print(f"False positive: add '<path> | <rule> | <reason>' to .git/{ALLOW_FILE}")
         return FOUND
     return 0
 
